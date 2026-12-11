@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "proptimus-raphan"
-version = "0.1.0"
+version = "0.2.0"
 description = "Rapid constrained alpha carbon optimisation using overlapping substructures"
 readme = "README.md"
 license-files = ["LICENSE"]
@@ -15,22 +15,26 @@ requires-python = ">=3.9"
 
 classifiers = [
   "Programming Language :: Python :: 3",
-  "Operating System :: OS Independent"
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS"
 ]
 
-[project.optional-dependencies]
-conda-deps = [
-  "biopython",
-  "rdkit",
-  "xtb",
-  "tqdm",
+dependencies = [
+  "ase>=3.22",
+  "biopython>=1.85",
+  "gfnff==0.3.2",
+  "numpy>=1.21",
+  "rdkit>=2025.9.1",
+  "scipy>=1.10",
+  "tqdm>=4.67",
 ]
 
 [project.scripts]
-raphan = "raphan:main"
+raphan = "proptimus_raphan.raphan:main"
 
 [project.urls]
 Homepage = "https://github.com/sb-ncbr/proptimus_raphan"
 
 [tool.setuptools]
-py-modules = ["raphan"]
+package-dir = {"" = "src"}
+packages = ["proptimus_raphan"]

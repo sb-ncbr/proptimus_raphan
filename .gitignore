@@ -1,1 +1,8 @@
 __pycache__
+*.egg-info/
+build/
+.idea/
+l.out
+issue.txt
+examples/pokus/
+*.pdf

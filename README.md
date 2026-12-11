@@ -5,36 +5,33 @@
 PROPTIMUS RAPHAN is a rapid alternative to constrained alpha-carbon optimisation. This approach divides a protein structure into overlapping substructures, allowing each to be optimised independently. As a result, the computation time is linear with respect to the size of the structure. Our approach can achieve results comparable to overall structure optimisation with constrained alpha carbons in significantly less time. PROPTIMUS RAPHAN employs an almost quantum-mechanically accurate force field, [GFN-FF](https://onlinelibrary.wiley.com/doi/10.1002/anie.202004239). This force field is generic, physics-based, and suitable for large molecular systems. Methodological details are described in the [article](https://www.biorxiv.org/content/10.1101/2025.11.24.690085v2.full).
 
 ## Getting Started
-Before running PROPTIMUS RAPHAN for the first time, you need to create and activate a Conda environment where the script will always be executed. You can set up the Conda environment in three steps:
+PROPTIMUS RAPHAN is a Python package installed with pip. It requires Python 3.9 or newer on Linux (x86_64 or aarch64) or macOS (Apple silicon). GFN-FF calculations are performed by the [gfnff](https://github.com/pprcht/gfnff) library through its [ASE](https://ase-lib.org) calculator; no external programs are needed.
 
-**1. Download and run the [Miniconda](https://www.anaconda.com/docs/getting-started/miniconda/main) installer**
-
-```
-wget https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh
-bash Miniconda3-latest-Linux-x86_64.sh
-```
-
-**2. Clone GitHub repository:**
+**1. Clone GitHub repository:**
 
 ```
 git clone https://github.com/sb-ncbr/proptimus_raphan
+cd proptimus_raphan
 ```
 
-**3. Set up a virtual environment**
-
-* Create a virtual environment named `proptimus-raphan`:
+**2. Create and activate a virtual environment** (recommended):
 
 ```
-conda env create -f proptimus_raphan/environment.yml
+python3 -m venv venv
+source venv/bin/activate
 ```
 
-* Activate the virtual environment:
+**3. Install PROPTIMUS RAPHAN with its dependencies:**
 
 ```
-conda activate proptimus-raphan
+pip install .
 ```
 
-Once the Conda environment is created and activated, no further installation is required, and PROPTIMUS RAPHAN is ready to run.
+After the installation, the `raphan` command is available in the activated virtual environment.
+
+### Formal charges
+
+Formal charges of atoms are read from columns 79-80 of the PDB file (e.g. `1+`, `1-`). Atoms without a charge are neutral. In GFN-FF calculations, every residue keeps the sum of formal charges of its atoms (the same treatment as in xtb with PDB input).
 
 ## Executing the calculation
 
@@ -60,7 +57,7 @@ raphan --PDB_file examples/P0DL07.pdb --data_dir P0DL07_test
 For testing purposes, you can compare the optimised structure with the reference:
 
 ```bash
-diff examples/P0DL07_optimised.pdb P0DL07_test/optimised_PDB/P0DL07_optimised.pdb
+diff examples/P0DL07_optimised.pdb P0DL07_test/optimised_PDB/optimised.pdb
 ```
 Please note that the resulting structures may vary slightly. This is due to numerical instabilities caused by running on different hardware.
 
@@ -80,7 +77,7 @@ docker run --rm --name proptimus \
   -v ./examples:/opt/proptimus/examples \
   -v ./results:/opt/proptimus/results \
   local/proptimus \
-  python raphan.py --PDB_file examples/P0DL07.pdb --data_dir results/P0DL07
+  raphan --PDB_file examples/P0DL07.pdb --data_dir results/P0DL07
 ```
 
 ## Reproduction of test results from the publication about PROPTIMUS RAPHAN
