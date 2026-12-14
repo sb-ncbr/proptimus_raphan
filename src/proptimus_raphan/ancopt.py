@@ -159,13 +159,14 @@ def lindh_hessian(numbers, xyz, active, rho_cut=1e-3, r_max=6.0):
     return acc.matrix()
 
 
-def ancopt(atoms, fmax, steps, regenerate=0):
+def ancopt(atoms, fmax, steps, trajectory=None):
     """ANCopt-like optimiser of ASE atoms (with calculator); atoms fixed by FixAtoms are not moved.
     Lindh model Hessian of the free atoms (eigenvalues bounded from below) as the initial Hessian,
     rational function optimisation (RFO) steps, per-atom step limit and BFGS Hessian updates.
     With fixed atoms removed the free-atom Hessian has no translational/rotational modes, so working in its
     eigenbasis (ANC) is equivalent to Cartesian free coordinates.
-    regenerate: new model Hessian (ANC) every N steps (0 = never).
+    With trajectory (file path), the structure of every step (the starting one included) is written there
+    as multi-frame xyz with energy (Eh) and the largest force (eV/A) in the comment line (as xtbopt.log of xtb).
     Returns (converged, number_of_steps)."""
     free = np.ones(len(atoms), dtype=bool)
     for constraint in atoms.constraints:
@@ -176,9 +177,17 @@ def ancopt(atoms, fmax, steps, regenerate=0):
     numbers = atoms.get_atomic_numbers()
     positions = atoms.get_positions()
 
+    symbols = atoms.get_chemical_symbols()
+    trajectory_file = open(trajectory, "w") if trajectory is not None else None
+
     def forces_of(positions):
         atoms.set_positions(positions)
-        return atoms.get_forces()[free].ravel()
+        forces = atoms.get_forces()
+        if trajectory_file is not None:
+            largest_force = np.sqrt((forces[free] ** 2).sum(1)).max() if n_free else 0.0
+            trajectory_file.write(f"{len(symbols)}\n energy: {atoms.get_potential_energy() / Hartree:.12f} fmax: {largest_force:.6f}\n")
+            trajectory_file.writelines(f"{symbol:2s} {x:14.8f} {y:14.8f} {z:14.8f}\n" for symbol, (x, y, z) in zip(symbols, positions))
+        return forces[free].ravel()
 
     def model_hessian(positions):
         """Lindh model Hessian of the free atoms (eV/A^2), eigenvalues bounded from below.
@@ -234,10 +243,123 @@ def ancopt(atoms, fmax, steps, regenerate=0):
         positions[free] = x_new.reshape(-1, 3)
         f_new = forces_of(positions)
         n_steps += 1
-        if regenerate and n_steps % regenerate == 0:  # new ANC: model Hessian at the current geometry
-            H = model_hessian(positions)
-        else:
-            H = bfgs_update(H, s, f - f_new)
+        H = bfgs_update(H, s, f - f_new)
         x, f = x_new, f_new
         converged = bool(np.sqrt((f.reshape(-1, 3) ** 2).sum(1)).max() < fmax)
+    if trajectory_file is not None:
+        trajectory_file.close()
     return converged, n_steps
+
+
+# L-ANCopt of xtb 6.7.1 (relaxation_engine.f90: l_ancopt, lbfgs_relax, lbfgs_step; optimizer.f90: get_optthr),
+# default settings of "xtb --opt" (optimisation level normal) with GFN-FF. Atomic units (Eh, bohr) inside.
+LANC_E_THR = 5.0e-6  # Eh, energy change (optimisation level normal)
+LANC_G_THR = 1.0e-3  # Eh/bohr, norm of the gradient in ANC (optimisation level normal)
+LANC_MICRO_CYCLE = 20  # lifetime of the ANC (Hessian reset), grows by factor 1.1 up to 2 * LANC_MICRO_CYCLE
+LANC_MEMORY = 20  # L-BFGS images
+LANC_MAX_DISPLACEMENT = 1.0  # bohr, maximum length of one step (norm in ANC)
+LANC_HMAX = 5.0  # Eh/bohr^2, upper eigenvalue cutoff of the model Hessian
+
+
+def _lbfgs_step(iteration, memory, gradient, glast, displacement, hdiag, s, y, rho, a):
+    """xtb lbfgs_step (including its indexing), returns the new displacement."""
+    this = (iteration - 1) % memory
+    s[:, this] = displacement
+    y[:, this] = gradient - glast
+    rho[this] = 1.0 / max(abs(s[:, this] @ y[:, this]), np.finfo(float).eps)
+    q = gradient.copy()
+    for mem in range(iteration, max(1, iteration - memory) - 1, -1):
+        i = (mem - 1) % memory
+        a[i] = rho[i] * (s[:, i] @ q)
+        q -= a[i] * y[:, i]
+    d = hdiag * q
+    for mem in range(max(1, iteration - memory), iteration + 1):
+        i = (mem - 1) % memory
+        b = rho[i] * (y[:, i] @ d)
+        d += s[:, i] * (a[i] - b)
+    return -d
+
+
+def _rf_step_diagonal(eigenvalues, gradient):
+    """Rational function step for a diagonal Hessian: lowest root mu of mu = -sum g_i^2 / (lambda_i - mu)."""
+    g2 = gradient ** 2
+    upper = eigenvalues.min()
+    lower = upper - 1.0
+    while lower + (g2 / (eigenvalues - lower)).sum() > 0:  # f(mu) = mu + sum g^2/(lambda - mu) is increasing below min(lambda)
+        lower = upper - 2 * (upper - lower)
+    for _ in range(200):  # bisection
+        mu = 0.5 * (lower + upper)
+        if mu + (g2 / (eigenvalues - mu)).sum() > 0:
+            upper = mu
+        else:
+            lower = mu
+    return -gradient / (eigenvalues - 0.5 * (lower + upper))
+
+
+def l_ancopt(atoms, maxcycle=None):
+    """Port of the xtb L-ANC optimiser for ASE atoms with a GFN-FF calculator; atoms fixed by FixAtoms are not moved.
+    Approximate normal coordinates (eigenvectors of the model Hessian of the free atoms, eigenvalues clamped to
+    [hlow, hmax]) are rebuilt every micro cycle; in them the first step is a rational function step and the
+    following ones are L-BFGS steps with the inverse eigenvalues as the initial inverse Hessian.
+    Converged when the energy decreased by less than LANC_E_THR and the gradient norm is below LANC_G_THR.
+    Difference from xtb: the generic Lindh model Hessian is used instead of the GFN-FF topology-based one
+    (gff_ddvopt), which is not accessible from Python; it only changes the preconditioning.
+    Returns (converged, number_of_steps)."""
+    free = np.ones(len(atoms), dtype=bool)
+    for constraint in atoms.constraints:
+        if isinstance(constraint, FixAtoms):
+            free[constraint.index] = False
+    n_atoms = len(atoms)
+    nvar = 3 * int(free.sum())
+    numbers = atoms.get_atomic_numbers()
+    if maxcycle is None:
+        maxcycle = min(max(3 * n_atoms, 200), 10000)
+    hlow = 0.02  # xtb with GFN-FF
+    if n_atoms > 2000:
+        hlow = min(0.02 + (n_atoms - 2000) * 5.0e-6, 0.05)
+    positions = atoms.get_positions() / Bohr  # bohr
+
+    def energy_gradient(positions):
+        atoms.set_positions(positions * Bohr)
+        energy = atoms.get_potential_energy() / Hartree
+        gradient = -atoms.get_forces()[free].ravel() * Bohr / Hartree
+        return energy, gradient
+
+    energy, gradient = energy_gradient(positions)
+    iteration, this_cycle, converged = 0, LANC_MICRO_CYCLE, False
+    while not converged and iteration < maxcycle:
+        # new ANC: eigenvectors of the model Hessian at the current geometry (single precision as in xtb)
+        hessian = lindh_hessian(numbers, positions, active=free).astype(np.float32)
+        eigenvalues, trafo = scipy.linalg.eigh(hessian, overwrite_a=True, check_finite=False)
+        eigenvalues = np.clip(eigenvalues.astype(np.float64), hlow, LANC_HMAX)
+        trafo = trafo.astype(np.float64)
+        hdiag = 1.0 / eigenvalues
+        x0 = positions[free].ravel().copy()
+        anc = np.zeros(nvar)
+
+        # lbfgs_relax
+        memory = min(LANC_MEMORY, this_cycle)
+        s, y = np.zeros((nvar, memory)), np.zeros((nvar, memory))
+        rho, a = np.zeros(memory), np.zeros(memory)
+        g_anc = trafo.T @ gradient
+        gnorm = np.linalg.norm(g_anc)
+        displacement = _rf_step_diagonal(eigenvalues, g_anc)
+        for cycle in range(1, this_cycle + 1):
+            iteration += 1
+            alpha = 1.5 if gnorm < 0.002 else 1.0  # as in xtb (its further branches are never reached)
+            step_length = alpha * np.linalg.norm(displacement)
+            if step_length > LANC_MAX_DISPLACEMENT:
+                displacement = LANC_MAX_DISPLACEMENT * displacement / step_length
+            anc += displacement * alpha
+            positions[free] = (x0 + trafo @ anc).reshape(-1, 3)
+            glast, elast = g_anc, energy
+            energy, gradient = energy_gradient(positions)
+            g_anc = trafo.T @ gradient
+            ediff = energy - elast
+            gnorm = np.linalg.norm(g_anc)
+            converged = bool(ediff < 0.0 and abs(ediff) < LANC_E_THR and gnorm < LANC_G_THR)
+            if converged:
+                break
+            displacement = _lbfgs_step(cycle, memory, g_anc, glast, displacement, hdiag, s, y, rho, a)
+        this_cycle = min(int(np.ceil(this_cycle * 1.1)), 2 * LANC_MICRO_CYCLE)
+    return converged, iteration

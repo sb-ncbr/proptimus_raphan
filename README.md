@@ -2,7 +2,7 @@
 
 ## Description
 
-PROPTIMUS RAPHAN is a rapid alternative to constrained alpha-carbon optimisation. This approach divides a protein structure into overlapping substructures, allowing each to be optimised independently. As a result, the computation time is linear with respect to the size of the structure. Our approach can achieve results comparable to overall structure optimisation with constrained alpha carbons in significantly less time. PROPTIMUS RAPHAN employs an almost quantum-mechanically accurate force field, [GFN-FF](https://onlinelibrary.wiley.com/doi/10.1002/anie.202004239). This force field is generic, physics-based, and suitable for large molecular systems. Methodological details are described in the [article](https://www.biorxiv.org/content/10.1101/2025.11.24.690085v2.full).
+PROPTIMUS RAPHAN is a rapid alternative to fixed alpha-carbon optimisation. This approach divides a protein structure into overlapping substructures, allowing each to be optimised independently. As a result, the computation time is linear with respect to the size of the structure. Our approach can achieve results comparable to overall structure optimisation with fixed alpha carbons in significantly less time. PROPTIMUS RAPHAN employs an almost quantum-mechanically accurate force field, [GFN-FF](https://onlinelibrary.wiley.com/doi/10.1002/anie.202004239). This force field is generic, physics-based, and suitable for large molecular systems. Methodological details are described in the [article](https://www.biorxiv.org/content/10.1101/2025.11.24.690085v2.full).
 
 ## Getting Started
 PROPTIMUS RAPHAN is a Python package installed with pip. It requires Python 3.9 or newer on Linux (x86_64 or aarch64) or macOS (Apple silicon). GFN-FF calculations are performed by the [gfnff](https://github.com/pprcht/gfnff) library through its [ASE](https://ase-lib.org) calculator; no external programs are needed.
@@ -45,9 +45,11 @@ Formal charges of atoms are read from columns 79-80 of the PDB file (e.g. `1+`, 
 
 `--cpu CPU`                                       How many CPUs should be used for the calculation.
 
-`--delete_auxiliary_files`                        Auxiliary calculation files can be large. With this argument, the auxiliary files will be deleted during the calculation. Do not use in combination with the argument `‑‑constrained_alpha_carbons_optimisations`!
+`--substructure_trajectories`                     The optimisation trajectory of each substructure in each iteration will be stored in <data_dir>/sub_<residue>/trajectory_<iteration>.xyz. Please note that the trajectories need a lot of disk space.
 
-`--constrained_alpha_carbons_optimisations`       To test the methodology. The original structure and the PROPTIMUS RAPHAN–optimised structure will be optimised with constrained alpha carbons. Short comparison will be stored in <data_dir>/comparison.json. Please note that optimisation with constrained alpha carbons is computationally expensive for larger protein structures.
+`--only_hydrogens`                                Only hydrogens will be optimised, all other atoms will be fixed. Only the first phase of the optimisation is performed, the final refinement is skipped.
+
+`--fixed_alpha_carbons_optimisations`       To test the methodology. The original structure and the PROPTIMUS RAPHAN–optimised structure will be optimised with fixed alpha carbons. Short comparison will be stored in <data_dir>/comparison.json. Please note that optimisation with fixed alpha carbons is computationally expensive for larger protein structures.
 
 ### Example of executing the calculation:
 

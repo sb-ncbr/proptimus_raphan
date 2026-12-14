@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "proptimus-raphan"
 version = "0.2.0"
-description = "Rapid constrained alpha carbon optimisation using overlapping substructures"
+description = "Rapid fixed alpha carbon optimisation using overlapping substructures"
 readme = "README.md"
 license-files = ["LICENSE"]
 authors = [

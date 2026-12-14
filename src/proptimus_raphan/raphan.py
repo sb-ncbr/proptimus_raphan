@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
+# gfnff_settings must be imported first (it sets OMP_NUM_THREADS before numpy, scipy and libgfnff are loaded)
+from proptimus_raphan.gfnff_settings import FMAX, SOLVENT, charge_settings
 import argparse
-import json
 import os
-os.environ.setdefault("OMP_NUM_THREADS", "1")  # must be set before libgfnff (OpenMP) is loaded
 import shutil
 import numpy as np
 import tqdm
@@ -18,50 +18,11 @@ from rdkit import Chem
 from scipy.sparse import csr_matrix
 from scipy.spatial import cKDTree
 from proptimus_raphan.ancopt import ancopt
+from proptimus_raphan.comparison import run_fixed_alpha_optimisations
 from time import time
 
-# GFN-FF / optimisation settings (ALPB water as the former "xtb --alpb water")
-SOLVENT = "water"
-FMAX = 0.005  # eV/A; ASE fmax equivalent of xtb "--opt tight" was too loose for RAPHAN (premature convergence)
-REFERENCE_MAX_STEPS = 10000
-REFERENCE_ANC_REGENERATION = 20  # constrained alpha carbons optimisation: new ANC every 20 steps
 CAP_LENGTH = {"C": 1.09, "N": 1.01, "O": 0.96, "S": 1.34}  # A, bond lengths of hydrogen caps
-STICKY_TOLERANCE = 1.10  # a substructure stays with its worker while that worker's load <= tolerance * mean load
-
-
-def is_alpha_carbon(atom):
-    """Alpha carbon of a residue (not e.g. a calcium ion or a carbon named CA in a heteroresidue)."""
-    return atom.name == "CA" and atom.element == "C" and not atom.get_parent().id[0].startswith("H_")
-
-
-def _parse_charge_field(field):
-    field = field.strip()
-    if not field:
-        return 0
-    if field[-1] in "+-" and field[:-1].isdigit():
-        return int(field[:-1]) * (1 if field[-1] == "+" else -1)
-    if field[0] in "+-" and field[1:].isdigit():
-        return int(field[1:]) * (1 if field[0] == "+" else -1)
-    raise ValueError(f"Unknown formal charge '{field}'.")
-
-
-def read_formal_charges(pdb_file, structure):
-    """Formal charges from PDB columns 79-80 ("1+", "1-", "2+", ...).
-    Returned as a list in the order of structure.get_atoms() (atoms matched by chain, residue and atom name)."""
-    charges_by_id = {}
-    with open(pdb_file) as pdb:
-        for line in pdb:
-            if line.startswith("ENDMDL"):
-                break
-            if line.startswith(("ATOM  ", "HETATM")):
-                key = (line[21], int(line[22:26]), line[26].strip(), line[12:16].strip())
-                charges_by_id.setdefault(key, _parse_charge_field(line[78:80] if len(line) > 78 else ""))
-    charges = []
-    for atom in structure.get_atoms():
-        residue = atom.get_parent()
-        key = (residue.get_parent().id, residue.id[1], residue.id[2].strip(), atom.get_id())
-        charges.append(charges_by_id.get(key, 0))
-    return charges
+MAX_CYCLE_START = 10  # maximum number of optimisation steps of a substructure in the first iteration, +1 in every next iteration
 
 
 def load_arguments():
@@ -80,17 +41,21 @@ def load_arguments():
                         required=False,
                         default=1,
                         help='How many CPUs should be used for the calculation.')
-    parser.add_argument('--constrained_alpha_carbons_optimisations',
+    parser.add_argument('--fixed_alpha_carbons_optimisations',
                         action="store_true",
                         help='For testing the methodology. '
-                             'The original structure and the PROPTIMUS RAPHANgfnff optimized structure will be optimized with constrained alpha carbons.'
+                             'The original structure and the PROPTIMUS RAPHANgfnff optimized structure will be optimized with fixed alpha carbons.'
                              'Short comparison will be stored in <data_dir>/comparison.json. '
-                             'Please note that optimization with constrained alpha carbons is computationally expensive for larger protein structures.')
-    parser.add_argument("--delete_auxiliary_files",
+                             'Please note that optimization with fixed alpha carbons is computationally expensive for larger protein structures.')
+    parser.add_argument("--substructure_trajectories",
                         action="store_true",
-                        help="Auxiliary calculation files can be large. With this argument, "
-                             "the auxiliary files will be deleted during the calculation."
-                             "Do not use in combination with the argument --constrained_alpha_carbons_optimisations!")
+                        help="The optimisation trajectory of each substructure in each iteration will be stored "
+                             "in <data_dir>/sub_<residue>/trajectory_<iteration>.xyz. "
+                             "Please note that the trajectories need a lot of disk space.")
+    parser.add_argument("--only_hydrogens",
+                        action="store_true",
+                        help="Only hydrogens will be optimised, all other atoms will be fixed. "
+                             "Only the first phase of the optimisation is performed, the final refinement is skipped.")
 
     args = parser.parse_args()
     if not os.path.isfile(args.PDB_file):
@@ -122,12 +87,14 @@ class Substructure_data:
         self.cost = len(region)  # size of the last substructure (load balancing)
 
 
-def init_worker(coordinates_param, updated_coordinates_param, formal_charges_param, static_param):
-    global coordinates, updated_coordinates, formal_charges, static
+def init_worker(coordinates_param, updated_coordinates_param, formal_charges_param, static_param, substructure_trajectories_param, only_hydrogens_param):
+    global coordinates, updated_coordinates, formal_charges, static, substructure_trajectories, only_hydrogens
     coordinates = coordinates_param
     updated_coordinates = updated_coordinates_param
     formal_charges = formal_charges_param
     static = static_param
+    substructure_trajectories = substructure_trajectories_param
+    only_hydrogens = only_hydrogens_param
 
 
 def build_static_data(structure, repaired_pdb_file):
@@ -147,8 +114,9 @@ def build_static_data(structure, repaired_pdb_file):
     resname = np.array([atom.get_parent().resname for atom in atoms])
     residues = {residue.full_id: index for index, residue in enumerate(structure.get_residues())}
     return {"element": element,
+            "is_H": element == "H",
             "is_C": np.array([mol.GetAtomWithIdx(k).GetSymbol() == "C" for k in range(len(atoms))]),
-            "is_CA": np.array([is_alpha_carbon(atom) for atom in atoms]),
+            "is_CA": np.array([atom.name == "CA" and atom.element == "C" and not atom.get_parent().id[0].startswith("H_") for atom in atoms]),
             "residue": np.array([residues[atom.get_parent().full_id] for atom in atoms]),
             "is_water": resname == "HOH",
             "is_water_O": (resname == "HOH") & (element == "O"),
@@ -156,28 +124,22 @@ def build_static_data(structure, repaired_pdb_file):
             "indices": graph.indices}
 
 
-def charge_settings(atom_charges, residues):
-    """GFN-FF charge settings for a (sub)structure from per-atom formal charges.
-    Every residue is a charge group, which keeps the sum of formal charges of its atoms (as xtb with PDB input)."""
-    atom_charges = np.asarray(atom_charges, dtype=float)
-    return {"charge": int(round(atom_charges.sum())),
-            "ref_charges": atom_charges,
-            "charge_groups": np.asarray(residues)}
-
-
-def build_substructure(substructure_data, phase, X):
-    """Substructure of atoms in minimum radius around optimised atoms, extended through bonds up to maximum radius
-    so that only C-C bonds are broken. Returns indices of substructure atoms, their coordinates and modes."""
+def optimise_substructure(substructure_data,
+                          iteration,
+                          phase):
+    X = np.frombuffer(coordinates, dtype=np.float64).reshape(-1, 3)
+    # substructure of atoms in minimum radius around optimised atoms, extended through bonds up to maximum radius
+    # so that only C-C bonds are broken
     region = substructure_data.region
     if phase == "optimisation":
         optimised_atoms = substructure_data.optimised_atoms
-        minimum_radius = 6
         flexible_radius = 4
+        minimum_radius = 6
         maximum_radius = 12
     elif phase == "final refinement":
         optimised_atoms = substructure_data.final_optimised_atoms
-        minimum_radius = 8
         flexible_radius = 4
+        minimum_radius = 8
         maximum_radius = 12
 
     # find effective neighbourhood
@@ -210,10 +172,10 @@ def build_substructure(substructure_data, phase, X):
     # coordinates rounded to 0.001 A as by writing to and reading from PDB file
     positions = np.array([float(f"{v:.3f}") for v in X[substructure_indices].ravel()], dtype=np.float32).astype(np.float64).reshape(-1, 3)
 
-    # definitions of which atoms should be constrained during optimization
-    # optimized atoms are not constrained during optimisation and written into the overall structure
-    # flexible atoms are not constrained during optimisation and are not written into the overall structure
-    # constrained atoms are fixed during optimisation and are not written into the overall structure
+    # definitions of which atoms should be fixed during optimisation
+    # optimised atoms move during optimisation and are written into the overall structure
+    # flexible atoms move during optimisation and are not written into the overall structure
+    # fixed atoms do not move during optimisation and are not written into the overall structure
     is_optimised = np.zeros(len(X), dtype=bool)
     is_optimised[optimised_atoms] = True
     is_optimised = is_optimised[substructure_indices]
@@ -221,29 +183,22 @@ def build_substructure(substructure_data, phase, X):
     substructure_kdtree = None
     modes = np.empty(len(substructure_indices), dtype="<U11")
     for k, i in enumerate(substructure_indices):
-        if static["is_CA"][i]:
-            modes[k] = "constrained"
+        if static["is_CA"][i] or (only_hydrogens and not static["is_H"][i]):  # with --only_hydrogens only hydrogens move
+            modes[k] = "fixed"
         elif static["is_water_O"][i]:
             if substructure_kdtree is None:
                 substructure_kdtree = cKDTree(positions)
             near = substructure_indices[substructure_kdtree.query_ball_point(positions[k], 3.5)]
-            modes[k] = "optimised" if is_optimised[k] and np.any(~static["is_water"][near]) else "constrained"
+            modes[k] = "optimised" if is_optimised[k] and np.any(~static["is_water"][near]) else "fixed"
         elif is_optimised[k]:
             modes[k] = "optimised"
         elif is_flexible[k]:
             modes[k] = "flexible"
         else:
-            modes[k] = "constrained"
-    return substructure_indices, positions, modes
+            modes[k] = "fixed"
 
-
-def optimise_substructure(substructure_data,
-                          iteration,
-                          phase):
-    X = np.frombuffer(coordinates, dtype=np.float64).reshape(-1, 3)
-    substructure_indices, positions, modes = build_substructure(substructure_data, phase, X)
     optimised_atoms_indices = np.nonzero(modes == "optimised")[0]
-    constrained_atoms_indices = np.nonzero(modes == "constrained")[0]
+    fixed_atoms_indices = np.nonzero(modes == "fixed")[0]
     symbols = [static["element"][i].capitalize() for i in substructure_indices]
     atom_charges = [formal_charges[i] for i in substructure_indices]
     residues = static["residue"][substructure_indices]
@@ -260,23 +215,22 @@ def optimise_substructure(substructure_data,
                 caps_parents.append(k)
     if caps_positions:
         caps_parents = np.array(caps_parents)
-        caps_fixed = len(substructure_indices) + np.nonzero(modes[caps_parents] == "constrained")[0]  # caps of constrained atoms are fixed
-        constrained_atoms_indices = np.concatenate([constrained_atoms_indices, caps_fixed])
+        caps_fixed = len(substructure_indices) + np.nonzero(modes[caps_parents] == "fixed")[0]  # caps of fixed atoms are fixed too
+        fixed_atoms_indices = np.concatenate([fixed_atoms_indices, caps_fixed])
         symbols += ["H"] * len(caps_positions)
         positions = np.concatenate([positions, caps_positions])
         atom_charges += [0] * len(caps_positions)
         residues = np.concatenate([residues, residues[caps_parents]])
 
-    # optimise substructure by GFN-FF (ASE) with ancopt; constrained atoms are fixed
-    max_cycle = len(optimised_atoms_indices) + iteration
-    if max_cycle < 10:
-        max_cycle = 10
+    # optimise substructure by GFN-FF (ASE) with ancopt; fixed atoms do not move
+    max_cycle = MAX_CYCLE_START + iteration - 1
     ase_atoms = Atoms(symbols=symbols,
                       positions=positions)
-    ase_atoms.set_constraint(FixAtoms(indices=constrained_atoms_indices))
+    ase_atoms.set_constraint(FixAtoms(indices=fixed_atoms_indices))
     ase_atoms.calc = GFNFF(solvent=SOLVENT, **charge_settings(atom_charges, residues))
     try:
-        optimisation_converged, n_steps = ancopt(ase_atoms, fmax=FMAX, steps=max_cycle)
+        trajectory = substructure_data.data_dir / f"trajectory_{iteration}.xyz" if substructure_trajectories else None
+        optimisation_converged, n_steps = ancopt(ase_atoms, fmax=FMAX, steps=max_cycle, trajectory=trajectory)
     except Exception as error:
         with open(substructure_data.data_dir / f"gfnff_error_{iteration}.txt", "w") as error_file:
             error_file.write(repr(error))
@@ -309,98 +263,18 @@ def optimise_substructure(substructure_data,
     return optimised_coordinates, raphan_converged, substructure_data
 
 
-def sticky_worker(connection, init_args):
-    """Long-lived worker, receives a whole list of tasks per iteration."""
-    init_worker(*init_args)
-    while True:
-        tasks = connection.recv()
-        if tasks is None:
-            break
-        connection.send([optimise_substructure(*task) for task in tasks])
-    connection.close()
-
-
-def sticky_assignment(substructures, n_workers, owner, tolerance=STICKY_TOLERANCE):
-    """Deterministic assignment of substructures to workers.
-    substructures: list of non-converged Substructure_data; owner: dict residue index -> worker (updated in place).
-    Pass 1 keeps a substructure with its previous worker while that worker stays below tolerance * mean load,
-    pass 2 gives the rest to the least loaded worker (largest first, ties broken by index)."""
-    order = sorted(substructures, key=lambda sd: (-sd.cost, sd.optimised_residue_index))
-    target = tolerance * sum(sd.cost for sd in order) / n_workers
-    loads, buckets, rest = [0] * n_workers, [[] for _ in range(n_workers)], []
-    for sd in order:
-        w = owner.get(sd.optimised_residue_index)
-        if w is not None and loads[w] + sd.cost <= target:
-            loads[w] += sd.cost
-            buckets[w].append(sd)
-        else:
-            rest.append(sd)
-    for sd in rest:
-        w = min(range(n_workers), key=lambda k: (loads[k], k))
-        loads[w] += sd.cost
-        buckets[w].append(sd)
-        owner[sd.optimised_residue_index] = w
-    for w in range(n_workers):  # inside a worker: largest first (deterministic order)
-        buckets[w].sort(key=lambda sd: (-sd.cost, sd.optimised_residue_index))
-    return buckets, loads
-
-
-class StickyPool:
-    """Fixed workers; the assignment of substructures to workers is recomputed (deterministically, keeping
-    substructures with their workers where possible) only when the set of non-converged substructures changes."""
-
-    def __init__(self, n_workers, init_args):
-        context = multiprocessing.get_context("fork")
-        self.n_workers, self.owner, self.active_key, self.buckets_indices = n_workers, {}, None, None
-        self.connections, self.processes = [], []
-        for _ in range(n_workers):
-            parent, child = context.Pipe()
-            process = context.Process(target=sticky_worker, args=(child, init_args), daemon=True)
-            process.start()
-            child.close()
-            self.connections.append(parent)
-            self.processes.append(process)
-
-    def run_iteration(self, tasks):
-        by_index = {task[0].optimised_residue_index: task for task in tasks}
-        active_key = (tuple(sorted(by_index)), tasks[0][2] if tasks else None)
-        if active_key != self.active_key:  # some residue converged (or a new phase started)
-            buckets, _ = sticky_assignment([task[0] for task in tasks], self.n_workers, self.owner)
-            self.buckets_indices = [[sd.optimised_residue_index for sd in bucket] for bucket in buckets]
-            self.active_key = active_key
-        for connection, bucket in zip(self.connections, self.buckets_indices):
-            connection.send([by_index[i] for i in bucket])
-        results = []
-        for connection in self.connections:
-            results.extend(connection.recv())
-        return results
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exception):
-        self.close()
-
-    def close(self):
-        for connection in self.connections:
-            try:
-                connection.send(None)
-            except (BrokenPipeError, OSError):
-                pass
-        for process in self.processes:
-            process.join()
-
-
 class Raphan:
     def __init__(self,
                  data_dir: str,
                  PDB_file: str,
                  cpu: int,
-                 delete_auxiliary_files: bool):
+                 substructure_trajectories: bool = False,
+                 only_hydrogens: bool = False):
         self.data_dir = Path(data_dir)
         self.PDB_file = PDB_file
         self.cpu = cpu
-        self.delete_auxiliary_files = delete_auxiliary_files
+        self.substructure_trajectories = substructure_trajectories
+        self.only_hydrogens = only_hydrogens
 
     def optimise(self):
         self._load_molecule()
@@ -412,13 +286,15 @@ class Raphan:
         bar = tqdm.tqdm(total=100,
                         desc="Structure optimisation",
                         unit=" iteration")
-        with StickyPool(n_workers=self.cpu,
-                        init_args=(coordinates, updated_coordinates, formal_charges, static_data)) as pool:
+        with multiprocessing.get_context("fork").Pool(processes=self.cpu,
+                                                      initializer=init_worker,
+                                                      initargs=(coordinates, updated_coordinates, formal_charges, static_data, self.substructure_trajectories, self.only_hydrogens)) as pool:
             # optimisation
             for iteration in range(1, 50):
                 bar.update(1)
-                nonconverged_substructures = [(substructure, iteration, "optimisation") for substructure in self.substructures_data if not substructure.converged]
-                iteration_results = pool.run_iteration(nonconverged_substructures)
+                nonconverged_substructures = sorted(((substructure, iteration, "optimisation") for substructure in self.substructures_data if not substructure.converged),
+                                                    key=lambda task: -task[0].cost)  # largest first
+                iteration_results = pool.starmap(optimise_substructure, nonconverged_substructures, chunksize=1)
                 coordinates[:] = updated_coordinates[:]
                 for optimised_coordinates, convergence, substructure_data in iteration_results:
                     if optimised_coordinates is None and convergence is None and substructure_data is None:  # optimisation failed
@@ -435,30 +311,35 @@ class Raphan:
                 if all([substructure_data.converged for substructure_data in self.substructures_data]):
                     break
 
-            # final refinement
-            for substructure_data in self.substructures_data:
-                substructure_data.converged = False
-            for iteration in range(iteration + 1, iteration + 51):
-                bar.update(1)
-                nonconverged_substructures = [(substructure, iteration, "final refinement") for substructure in self.substructures_data if not substructure.converged]
-                iteration_results = pool.run_iteration(nonconverged_substructures)
-                coordinates[:] = updated_coordinates[:]
-                for optimised_coordinates, convergence, substructure_data in iteration_results:
-                    if optimised_coordinates is None and convergence is None and substructure_data is None:  # optimisation failed
-                        continue
-                    self.substructures_data[substructure_data.optimised_residue_index].archive.append(optimised_coordinates)
-                    self.substructures_data[substructure_data.optimised_residue_index].converged = convergence
-                    self.substructures_data[substructure_data.optimised_residue_index].cost = substructure_data.cost
-                for i, atom in enumerate(self.structure.get_atoms()):
-                    atom.coord = coordinates[i*3:i*3+3]
-                step = self.structure[0].copy()
-                step.id = iteration+1
-                step.serial_num = iteration+2
-                self.trajectory.add(step)
-                if all([substructure_data.converged for substructure_data in self.substructures_data]):
-                    bar.update(100 - iteration)
-                    bar.refresh()
-                    break
+            # final refinement (skipped with --only_hydrogens)
+            if self.only_hydrogens:
+                bar.update(100 - iteration)
+                bar.refresh()
+            else:
+                for substructure_data in self.substructures_data:
+                    substructure_data.converged = False
+                for iteration in range(iteration + 1, iteration + 51):
+                    bar.update(1)
+                    nonconverged_substructures = sorted(((substructure, iteration, "final refinement") for substructure in self.substructures_data if not substructure.converged),
+                                                        key=lambda task: -task[0].cost)  # largest first
+                    iteration_results = pool.starmap(optimise_substructure, nonconverged_substructures, chunksize=1)
+                    coordinates[:] = updated_coordinates[:]
+                    for optimised_coordinates, convergence, substructure_data in iteration_results:
+                        if optimised_coordinates is None and convergence is None and substructure_data is None:  # optimisation failed
+                            continue
+                        self.substructures_data[substructure_data.optimised_residue_index].archive.append(optimised_coordinates)
+                        self.substructures_data[substructure_data.optimised_residue_index].converged = convergence
+                        self.substructures_data[substructure_data.optimised_residue_index].cost = substructure_data.cost
+                    for i, atom in enumerate(self.structure.get_atoms()):
+                        atom.coord = coordinates[i*3:i*3+3]
+                    step = self.structure[0].copy()
+                    step.id = iteration+1
+                    step.serial_num = iteration+2
+                    self.trajectory.add(step)
+                    if all([substructure_data.converged for substructure_data in self.substructures_data]):
+                        bar.update(100 - iteration)
+                        bar.refresh()
+                        break
             bar.close()
             self.iterations = iteration
 
@@ -476,16 +357,6 @@ class Raphan:
         self.io.save(str(self.data_dir / "optimised_PDB" / "trajectory.pdb"))
         print("ok")
 
-        if self.delete_auxiliary_files:
-            print("Deleting auxiliary files...", end="")
-            final_pdb = self.data_dir / "optimised_PDB" / "optimised.pdb"
-            final_pdb.replace(self.data_dir / final_pdb.name)
-            trajectory = self.data_dir / "optimised_PDB" / "trajectory.pdb"
-            trajectory.replace(self.data_dir / trajectory.name)
-            for p in self.data_dir.iterdir():
-                if p.is_dir() and (p.name.startswith("sub_") or p.name in ["optimised_PDB", "input_PDB"]):
-                    shutil.rmtree(p)
-            print("ok")
 
     def _load_molecule(self):
         print(f"Loading of structure from {self.PDB_file}... ", end="", flush=True)
@@ -518,12 +389,38 @@ class Raphan:
         start.id = 1
         start.serial_num = 2
         self.trajectory.add(start)
-        self.formal_charges = read_formal_charges(self.PDB_file, self.structure)
+
+        # formal charges from columns 79-80 of the original PDB file ("1+", "1-", "2+", ...)
+        # stored as a list in the order of self.structure.get_atoms() (atoms matched by chain, residue and atom name)
+        def parse_charge_field(field):
+            field = field.strip()
+            if not field:
+                return 0
+            if field[-1] in "+-" and field[:-1].isdigit():
+                return int(field[:-1]) * (1 if field[-1] == "+" else -1)
+            if field[0] in "+-" and field[1:].isdigit():
+                return int(field[1:]) * (1 if field[0] == "+" else -1)
+            raise ValueError(f"Unknown formal charge '{field}'.")
+
+        charges_by_id = {}
+        with open(self.PDB_file) as pdb:
+            for line in pdb:
+                if line.startswith("ENDMDL"):
+                    break
+                if line.startswith(("ATOM  ", "HETATM")):
+                    key = (line[21], int(line[22:26]), line[26].strip(), line[12:16].strip())
+                    charges_by_id.setdefault(key, parse_charge_field(line[78:80] if len(line) > 78 else ""))
+        self.formal_charges = []
+        for atom in self.structure.get_atoms():
+            residue = atom.get_parent()
+            key = (residue.get_parent().id, residue.id[1], residue.id[2].strip(), atom.get_id())
+            self.formal_charges.append(charges_by_id.get(key, 0))
         self.total_charge = sum(self.formal_charges)
 
         # prepared substructures data for optimisation
         self.substructures_data = []
         kdtree = NeighborSearch(list(self.structure.get_atoms()))
+        hydrogens = {atom.serial_number for atom in self.structure.get_atoms() if atom.element == "H"}
         for residue_index, residue in enumerate(self.structure.get_residues()):
             substructure_data_dir = self.data_dir / f"sub_{residue.get_parent().id}_{residue.id[1]}_{residue.resname}"
             substructure_data_dir.mkdir(exist_ok=True)
@@ -547,6 +444,8 @@ class Raphan:
             else:  # heteroresidue
                 for atom in residue:
                     optimised_atoms.add(atom.serial_number)
+            if self.only_hydrogens:
+                optimised_atoms &= hydrogens
             self.substructures_data.append(Substructure_data(data_dir=substructure_data_dir,
                                                              residue_id={"chain_id": residue.get_parent().id,
                                                                          "residue_id": residue.id[1],
@@ -555,86 +454,23 @@ class Raphan:
                                                              region=np.array(sorted(atom.serial_number - 1 for atom in atoms_in_30A)),
                                                              optimised_atoms=np.array(sorted(serial_number - 1 for serial_number in optimised_atoms)),
                                                              final_optimised_atoms=np.array(sorted(atom.serial_number - 1 for atom in residue))))
+            if not optimised_atoms:  # nothing to optimise (residue without hydrogens with --only_hydrogens)
+                self.substructures_data[-1].converged = True
         print("ok")
         print(f"Total formal charge read from PDB: {self.total_charge:+d} "
               f"({sum(1 for charge in self.formal_charges if charge)} charged atoms)")
 
 
-
-def constrained_alpha_carbons_optimisation(input_pdb, output_pdb, formal_charges):
-    """Whole structure optimised by GFN-FF (ASE) with ancopt and fixed alpha carbons."""
-    structure = PDBParser(QUIET=True).get_structure("structure", input_pdb)
-    atoms = list(structure.get_atoms())
-    alpha_carbons_indices = [i for i, atom in enumerate(atoms) if is_alpha_carbon(atom)]
-    residues = {residue.full_id: index for index, residue in enumerate(structure.get_residues())}
-    ase_atoms = Atoms(symbols=[atom.element.capitalize() for atom in atoms],
-                      positions=[atom.coord for atom in atoms])
-    ase_atoms.set_constraint(FixAtoms(indices=alpha_carbons_indices))
-    ase_atoms.calc = GFNFF(solvent=SOLVENT, **charge_settings(formal_charges, [residues[atom.get_parent().full_id] for atom in atoms]))
-    t = time()
-    converged, n_steps = ancopt(ase_atoms, fmax=FMAX, steps=REFERENCE_MAX_STEPS, regenerate=REFERENCE_ANC_REGENERATION)
-    calculation_time = time() - t
-    with open(Path(output_pdb).parent / "gfnff_output.txt", "w") as log_file:
-        log_file.write(f"atoms={len(atoms)} charge={sum(formal_charges)} steps={n_steps} converged={converged}\n")
-    for atom, position in zip(atoms, ase_atoms.get_positions()):
-        atom.coord = position.astype(np.float32)
-    io = PDBIO()
-    io.set_structure(structure)
-    io.save(str(output_pdb))
-    return calculation_time, converged, n_steps
-
-
-def mean_absolute_deviation(pdb_file_1, pdb_file_2):
-    """Mean distance of corresponding atoms. Alpha carbons are fixed in all optimisations, so no superposition is needed."""
-    atoms_1 = PDBParser(QUIET=True).get_structure(id="structure", file=pdb_file_1).get_atoms()
-    atoms_2 = PDBParser(QUIET=True).get_structure(id="structure", file=pdb_file_2).get_atoms()
-    differences = [a1 - a2 for a1, a2 in zip(atoms_1, atoms_2)]
-    return round(float(sum(differences) / len(differences)), 4)
-
-
-def run_constrained_alpha_optimisations(raphan):
-    print("Running constrained alpha carbons optimisation... ", end="", flush=True)
-
-    ca_dir = raphan.data_dir / "constrained_alpha_carbons_optimisations"
-
-    # optimise original structure
-    (ca_dir / "original").mkdir(parents=True, exist_ok=True)
-    GFNFFca_time, GFNFFca_converged, GFNFFca_steps = constrained_alpha_carbons_optimisation(input_pdb=raphan.data_dir / "input_PDB" / Path(raphan.PDB_file).name,
-                                                                                            output_pdb=ca_dir / "original" / "optimised.pdb",
-                                                                                            formal_charges=raphan.formal_charges)
-
-    # optimise structure already optimised with raphan
-    (ca_dir / "raphan").mkdir(parents=True, exist_ok=True)
-    _, raphan_GFNFFca_converged, raphan_GFNFFca_steps = constrained_alpha_carbons_optimisation(input_pdb=raphan.data_dir / "optimised_PDB" / "optimised.pdb",
-                                                                                               output_pdb=ca_dir / "raphan" / "optimised.pdb",
-                                                                                               formal_charges=raphan.formal_charges)
-
-    # write results
-    results = {"PROPTIMUS RAPHANgfnff time": round(raphan.calculation_time, 4),
-               "PROPTIMUS RAPHANgfnff iterations": raphan.iterations,
-               "GFN-FFca time": round(GFNFFca_time, 4),
-               "GFN-FFca converged / steps": [GFNFFca_converged, GFNFFca_steps],
-               "PROPTIMUS RAPHANgfnff + GFN-FFca converged / steps": [raphan_GFNFFca_converged, raphan_GFNFFca_steps],
-               "total formal charge": raphan.total_charge,
-               "original / GFN-FFca MAD": mean_absolute_deviation(raphan.PDB_file, ca_dir / "original" / "optimised.pdb"),
-               "PROPTIMUS RAPHANgfnff / GFN-FFca MAD": mean_absolute_deviation(raphan.data_dir / "optimised_PDB" / "optimised.pdb", ca_dir / "original" / "optimised.pdb"),
-               "PROPTIMUS RAPHANgfnff / PROPTIMUS RAPHANgfnff + GFN-FFca MAD": mean_absolute_deviation(raphan.data_dir / "optimised_PDB" / "optimised.pdb", ca_dir / "raphan" / "optimised.pdb"),
-               "GFN-FFca / PROPTIMUS RAPHANgfnff + GFN-FFca MAD": mean_absolute_deviation(ca_dir / "original" / "optimised.pdb", ca_dir / "raphan" / "optimised.pdb")}
-    with open(raphan.data_dir / "comparison.json", 'w') as data_json:
-        json.dump(results, data_json, indent=4)
-    print("ok")
-
-
 def main():
     args = load_arguments()
     t = time()
-    raphan = Raphan(args.data_dir, args.PDB_file, args.cpu, args.delete_auxiliary_files)
+    raphan = Raphan(args.data_dir, args.PDB_file, args.cpu, args.substructure_trajectories, args.only_hydrogens)
     raphan.optimise()
     raphan.calculation_time = time() - t
     with open(raphan.data_dir / "time.txt", "w") as time_file:
         time_file.write(str(raphan.calculation_time))
-    if args.constrained_alpha_carbons_optimisations:
-        run_constrained_alpha_optimisations(raphan)
+    if args.fixed_alpha_carbons_optimisations:
+        run_fixed_alpha_optimisations(raphan)
     print("")
 
 
