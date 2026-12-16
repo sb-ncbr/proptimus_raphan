@@ -31,13 +31,13 @@ After the installation, the `raphan` command is available in the activated virtu
 
 ### Formal charges
 
-Formal charges of atoms are read from columns 79-80 of the PDB file (e.g. `1+`, `1-`). Atoms without a charge are neutral. In GFN-FF calculations, every residue keeps the sum of formal charges of its atoms (the same treatment as in xtb with PDB input).
+Formal charges of atoms are read from columns 79-80 of the PDB file (e.g. `1+`, `1-`) or from the item `_atom_site.pdbx_formal_charge` of the mmCIF file (e.g. `1`, `-1`). Atoms without a charge are neutral. In GFN-FF calculations, every residue keeps the sum of formal charges of its atoms (the same treatment as in xtb with PDB input).
 
 ## Executing the calculation
 
 ### Required arguments
 
-`--PDB_file PDB_FILE`          PDB file with structure, which should be optimised.
+`--PDB_file STRUCTURE_FILE` or `--CIF_file STRUCTURE_FILE`          PDB or mmCIF file with structure, which should be optimised. Both arguments are equivalent; the format is given by the extension of the file: `.pdb` for PDB, `.cif` or `.mmcif` for mmCIF. Files with other extensions are not accepted. The optimised structure is saved in the format of the input file.
 
 `--data_dir DATA_DIR`          Directory for saving results.
 
@@ -62,6 +62,14 @@ For testing purposes, you can compare the optimised structure with the reference
 diff examples/P0DL07_optimised.pdb P0DL07_test/optimised_PDB/optimised.pdb
 ```
 Please note that the resulting structures may vary slightly. This is due to numerical instabilities caused by running on different hardware.
+
+The structure can also be in mmCIF format. In that case, the results are saved in mmCIF format too (`<data_dir>/optimised_CIF/optimised.cif`):
+
+```bash
+raphan --CIF_file examples/P0DL07.cif --data_dir P0DL07_cif_test
+diff examples/P0DL07_optimised.cif P0DL07_cif_test/optimised_CIF/optimised.cif
+```
+The optimised mmCIF file contains only the `_atom_site` category (in the same way, the optimised PDB file contains only the records of atoms).
 
 ## Running the calculation in the Docker container
 

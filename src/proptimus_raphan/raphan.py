@@ -8,17 +8,20 @@ import numpy as np
 import tqdm
 from ase import Atoms
 from ase.constraints import FixAtoms
-from Bio.PDB import PDBIO, PDBParser, NeighborSearch, Structure
+from Bio.PDB import NeighborSearch, Structure
 from gfnff import GFNFF
 from math import dist
 import multiprocessing
 from multiprocessing import RawArray
 from pathlib import Path
 from rdkit import Chem
+from rdkit.Chem import rdDetermineBonds
+from rdkit.Geometry import Point3D
 from scipy.sparse import csr_matrix
 from scipy.spatial import cKDTree
 from proptimus_raphan.ancopt import ancopt
 from proptimus_raphan.comparison import run_fixed_alpha_optimisations
+from proptimus_raphan.structure_files import STRUCTURE_FORMATS, read_formal_charges, read_structure, structure_format, structure_io
 from time import time
 
 CAP_LENGTH = {"C": 1.09, "N": 1.01, "O": 0.96, "S": 1.34}  # A, bond lengths of hydrogen caps
@@ -28,10 +31,12 @@ MAX_CYCLE_START = 10  # maximum number of optimisation steps of a substructure i
 def load_arguments():
     print("\nParsing arguments... ", end="", flush=True)
     parser = argparse.ArgumentParser()
-    parser.add_argument('--PDB_file',
+    parser.add_argument('--PDB_file', '--CIF_file',
+                        dest='structure_file',
                         type=str,
                         required=True,
-                        help='PDB file with structure, which should be optimised.')
+                        help='PDB file (extension .pdb) or mmCIF file (extension .cif or .mmcif) with structure, which should be optimised. '
+                             'The optimised structure is saved in the format of the input file.')
     parser.add_argument('--data_dir',
                         type=str,
                         required=True,
@@ -58,8 +63,12 @@ def load_arguments():
                              "Only the first phase of the optimisation is performed, the final refinement is skipped.")
 
     args = parser.parse_args()
-    if not os.path.isfile(args.PDB_file):
-        print(f"\nERROR! File {args.PDB_file} does not exist!\n")
+    if not os.path.isfile(args.structure_file):
+        print(f"\nERROR! File {args.structure_file} does not exist!\n")
+        exit()
+    if Path(args.structure_file).suffix.lower() not in STRUCTURE_FORMATS:
+        print(f"\nERROR! File {args.structure_file} has an unsupported extension! "
+              f"Supported extensions are {', '.join(STRUCTURE_FORMATS)}.\n")
         exit()
     if os.path.exists(args.data_dir):
         exit(f"\nError! Directory with name {args.data_dir} exists. "
@@ -97,13 +106,29 @@ def init_worker(coordinates_param, updated_coordinates_param, formal_charges_par
     only_hydrogens = only_hydrogens_param
 
 
-def build_static_data(structure, repaired_pdb_file):
+def build_static_data(structure):
     """Per-atom properties and the covalent bond graph of the whole structure (computed once).
-    Bonds are perceived by RDKit from the PDB file."""
+    Bonds are perceived by RDKit from the distances of atoms, in the same way as RDKit does it by reading a PDB file.
+    The RDKit molecule is built from the Biopython structure, so it does not depend on the format of the input file."""
     atoms = list(structure.get_atoms())
-    mol = Chem.MolFromPDBFile(str(repaired_pdb_file), removeHs=False, sanitize=False)
-    if mol is None or mol.GetNumAtoms() != len(atoms):
-        exit(f"\nERROR! RDKit and Biopython read different numbers of atoms from {repaired_pdb_file}.\n")
+    mol = Chem.RWMol()
+    conformer = Chem.Conformer(len(atoms))
+    for index, atom in enumerate(atoms):
+        residue = atom.get_parent()
+        try:
+            rdkit_atom = Chem.Atom(atom.element.capitalize())
+        except RuntimeError:
+            exit(f"\nERROR! Atom {atom.get_id()} of residue {residue.get_parent().id}:{residue.id[1]}:{residue.resname} has unknown element {atom.element}.\n")
+        residue_info = Chem.AtomPDBResidueInfo()  # residues are needed to perceive bonds of waters, metals and hydrogens
+        residue_info.SetResidueName(residue.resname)
+        residue_info.SetResidueNumber(residue.id[1])
+        residue_info.SetInsertionCode(residue.id[2])
+        residue_info.SetChainId(residue.get_parent().id)
+        rdkit_atom.SetMonomerInfo(residue_info)
+        mol.AddAtom(rdkit_atom)
+        conformer.SetAtomPosition(index, Point3D(*(round(float(coord), 3) for coord in atom.coord)))
+    mol.AddConformer(conformer)
+    rdDetermineBonds.DetermineConnectivity(mol)
     rows, cols = [], []
     for bond in mol.GetBonds():
         i, j = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
@@ -115,7 +140,7 @@ def build_static_data(structure, repaired_pdb_file):
     residues = {residue.full_id: index for index, residue in enumerate(structure.get_residues())}
     return {"element": element,
             "is_H": element == "H",
-            "is_C": np.array([mol.GetAtomWithIdx(k).GetSymbol() == "C" for k in range(len(atoms))]),
+            "is_C": element == "C",
             "is_CA": np.array([atom.name == "CA" and atom.element == "C" and not atom.get_parent().id[0].startswith("H_") for atom in atoms]),
             "residue": np.array([residues[atom.get_parent().full_id] for atom in atoms]),
             "is_water": resname == "HOH",
@@ -169,7 +194,7 @@ def optimise_substructure(substructure_data,
             in_substructure[b] = True
             atoms_with_broken_bonds.append(b)
     substructure_indices = np.nonzero(in_substructure)[0]
-    # coordinates rounded to 0.001 A as by writing to and reading from PDB file
+    # coordinates rounded to 0.001 A as by writing to and reading from PDB or mmCIF file
     positions = np.array([float(f"{v:.3f}") for v in X[substructure_indices].ravel()], dtype=np.float32).astype(np.float64).reshape(-1, 3)
 
     # definitions of which atoms should be fixed during optimisation
@@ -266,12 +291,16 @@ def optimise_substructure(substructure_data,
 class Raphan:
     def __init__(self,
                  data_dir: str,
-                 PDB_file: str,
+                 structure_file: str,
                  cpu: int,
                  substructure_trajectories: bool = False,
                  only_hydrogens: bool = False):
         self.data_dir = Path(data_dir)
-        self.PDB_file = PDB_file
+        self.structure_file = structure_file
+        self.format = structure_format(structure_file)  # "PDB" or "CIF", the optimised structure is saved in the same format
+        self.input_dir = self.data_dir / f"input_{self.format}"
+        self.optimised_dir = self.data_dir / f"optimised_{self.format}"
+        self.optimised_file = self.optimised_dir / f"optimised.{self.format.lower()}"
         self.cpu = cpu
         self.substructure_trajectories = substructure_trajectories
         self.only_hydrogens = only_hydrogens
@@ -282,7 +311,7 @@ class Raphan:
         coordinates = RawArray("d", [coord for atom in self.structure.get_atoms() for coord in atom.coord])
         updated_coordinates = RawArray("d", [coord for atom in self.structure.get_atoms() for coord in atom.coord])
         formal_charges = RawArray("i", self.formal_charges)
-        static_data = build_static_data(self.structure, self.repaired_PDB_file)
+        static_data = build_static_data(self.structure)
         bar = tqdm.tqdm(total=100,
                         desc="Structure optimisation",
                         unit=" iteration")
@@ -349,38 +378,37 @@ class Raphan:
             formatted_unconverged_residues = "; ".join(f"{res['chain_id']}:{res['residue_id']}:{res['residue_name']}" for res in self.unconverged_residues_ids)
             print(f"WARNING! OPTIMISATION FOR RESIDUE(S) {formatted_unconverged_residues} DID NOT CONVERGE!")
 
-        print(f"Saving optimised structure to {self.data_dir}/optimised_PDB/optimised.pdb... ", end="", flush=True)
+        print(f"Saving optimised structure to {self.optimised_file}... ", end="", flush=True)
         for atom in self.structure.get_atoms():
             atom.coord = coordinates[(atom.serial_number - 1) * 3:(atom.serial_number - 1) * 3 + 3]
-        self.io.save(str(self.data_dir / "optimised_PDB" / "optimised.pdb"))
+        self.io.save(str(self.optimised_file))
         self.io.set_structure(self.trajectory)
-        self.io.save(str(self.data_dir / "optimised_PDB" / "trajectory.pdb"))
+        self.io.save(str(self.optimised_dir / f"trajectory.{self.format.lower()}"))
         print("ok")
 
 
     def _load_molecule(self):
-        print(f"Loading of structure from {self.PDB_file}... ", end="", flush=True)
+        print(f"Loading of structure from {self.structure_file}... ", end="", flush=True)
 
         # creation of data directories
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        (self.data_dir / "input_PDB").mkdir(exist_ok=True)
-        (self.data_dir / "optimised_PDB").mkdir(exist_ok=True)
-        shutil.copy(self.PDB_file, self.data_dir / "input_PDB")
+        self.input_dir.mkdir(exist_ok=True)
+        self.optimised_dir.mkdir(exist_ok=True)
+        shutil.copy(self.structure_file, self.input_dir)
 
-        # open PDB file by Biopython and save it back to repair errors (e.g. wrong serial numbers of atoms)
+        # open the structure file by Biopython and save it back to repair errors (e.g. wrong serial numbers of atoms)
         try:
-            structure = PDBParser(QUIET=True).get_structure("structure", self.PDB_file)
-            repaired_PDB_file = str(self.data_dir / "input_PDB" / f"{Path(self.PDB_file).stem}_biopython.pdb")
-            io = PDBIO()
+            structure = read_structure(self.structure_file)
+            repaired_file = self.input_dir / f"{Path(self.structure_file).stem}_biopython.{self.format.lower()}"
+            io = structure_io(self.format)
             io.set_structure(structure)
-            io.save(repaired_PDB_file)
-        except KeyError:
-            exit(f"\nERROR! PDB file {self.PDB_file} does not contain any structure or file is corrupted.\n")
+            io.save(str(repaired_file))
 
-        # load structure
-        self.repaired_PDB_file = repaired_PDB_file
-        structure = PDBParser(QUIET=True).get_structure("structure", repaired_PDB_file)[0]
-        io = PDBIO()
+            # load structure
+            structure = read_structure(repaired_file)[0]
+        except (KeyError, ValueError):
+            exit(f"\nERROR! {self.format} file {self.structure_file} does not contain any structure or file is corrupted.\n")
+        io = structure_io(self.format)
         io.set_structure(structure)
         self.io = io
         self.structure = io.structure
@@ -390,26 +418,9 @@ class Raphan:
         start.serial_num = 2
         self.trajectory.add(start)
 
-        # formal charges from columns 79-80 of the original PDB file ("1+", "1-", "2+", ...)
+        # formal charges from the original file (columns 79-80 of PDB file, _atom_site.pdbx_formal_charge of mmCIF file)
         # stored as a list in the order of self.structure.get_atoms() (atoms matched by chain, residue and atom name)
-        def parse_charge_field(field):
-            field = field.strip()
-            if not field:
-                return 0
-            if field[-1] in "+-" and field[:-1].isdigit():
-                return int(field[:-1]) * (1 if field[-1] == "+" else -1)
-            if field[0] in "+-" and field[1:].isdigit():
-                return int(field[1:]) * (1 if field[0] == "+" else -1)
-            raise ValueError(f"Unknown formal charge '{field}'.")
-
-        charges_by_id = {}
-        with open(self.PDB_file) as pdb:
-            for line in pdb:
-                if line.startswith("ENDMDL"):
-                    break
-                if line.startswith(("ATOM  ", "HETATM")):
-                    key = (line[21], int(line[22:26]), line[26].strip(), line[12:16].strip())
-                    charges_by_id.setdefault(key, parse_charge_field(line[78:80] if len(line) > 78 else ""))
+        charges_by_id = read_formal_charges(self.structure_file)
         self.formal_charges = []
         for atom in self.structure.get_atoms():
             residue = atom.get_parent()
@@ -457,14 +468,14 @@ class Raphan:
             if not optimised_atoms:  # nothing to optimise (residue without hydrogens with --only_hydrogens)
                 self.substructures_data[-1].converged = True
         print("ok")
-        print(f"Total formal charge read from PDB: {self.total_charge:+d} "
+        print(f"Total formal charge read from {self.format} file: {self.total_charge:+d} "
               f"({sum(1 for charge in self.formal_charges if charge)} charged atoms)")
 
 
 def main():
     args = load_arguments()
     t = time()
-    raphan = Raphan(args.data_dir, args.PDB_file, args.cpu, args.substructure_trajectories, args.only_hydrogens)
+    raphan = Raphan(args.data_dir, args.structure_file, args.cpu, args.substructure_trajectories, args.only_hydrogens)
     raphan.optimise()
     raphan.calculation_time = time() - t
     with open(raphan.data_dir / "time.txt", "w") as time_file:
